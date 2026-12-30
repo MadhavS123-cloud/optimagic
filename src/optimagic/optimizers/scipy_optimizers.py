@@ -35,7 +35,7 @@ The following arguments are not supported as part of ``algo_options``:
 
 from __future__ import annotations
 
-import functools
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, SupportsInt, Tuple
 
@@ -1810,7 +1810,7 @@ class ScipyBasinhopping(Algorithm):
     supports_infinite_bounds=False,
     supports_linear_constraints=False,
     supports_nonlinear_constraints=False,
-    disable_history=True,
+    disable_history=False,
 )
 @dataclass(frozen=True)
 class ScipyBrute(Algorithm):
@@ -1826,9 +1826,8 @@ class ScipyBrute(Algorithm):
     the bounds. They are still necessary for optimagic to infer the number and
     format of the parameters.
 
-    The function evaluations can be parallelized over multiple cores. Due to the
-    parallelization, this algorithm cannot collect a history of parameters and
-    criterion evaluations.
+    The function evaluations can be parallelized over multiple cores while
+    collecting their history in the main process.
 
     """
 
@@ -1871,7 +1870,7 @@ class ScipyBrute(Algorithm):
     def _solve_internal_problem(
         self, problem: InternalOptimizationProblem, x0: NDArray[np.float64]
     ) -> InternalOptimizeResult:
-        workers = _get_workers(self.n_cores, self.batch_evaluator)
+        workers = _get_workers(problem, self.n_cores, self.batch_evaluator)
         if problem.bounds.lower is None or problem.bounds.upper is None:
             raise ValueError(
                 """Global algorithms like scipy_brute need finite bounds
@@ -1912,7 +1911,7 @@ class ScipyBrute(Algorithm):
     supports_infinite_bounds=False,
     supports_linear_constraints=False,
     supports_nonlinear_constraints=True,
-    disable_history=True,
+    disable_history=False,
 )
 @dataclass(frozen=True)
 class ScipyDifferentialEvolution(Algorithm):
@@ -2077,7 +2076,7 @@ class ScipyDifferentialEvolution(Algorithm):
     def _solve_internal_problem(
         self, problem: InternalOptimizationProblem, x0: NDArray[np.float64]
     ) -> InternalOptimizeResult:
-        workers = _get_workers(self.n_cores, self.batch_evaluator)
+        workers = _get_workers(problem, self.n_cores, self.batch_evaluator)
         import scipy.optimize
 
         res = scipy.optimize.differential_evolution(
@@ -2660,14 +2659,25 @@ class ScipyDirect(Algorithm):
         return process_scipy_result(res)
 
 
-def _get_workers(n_cores, batch_evaluator):
-    batch_evaluator = process_batch_evaluator(batch_evaluator)
-    out = functools.partial(
-        batch_evaluator,
-        n_cores=n_cores,
-        error_handling="raise",
-    )
-    return out
+def _get_workers(
+    problem: InternalOptimizationProblem,
+    n_cores: int,
+    batch_evaluator: BatchEvaluatorLiteral | BatchEvaluator,
+) -> Callable[
+    [Callable[..., Any], Iterable[NDArray[np.float64]]],
+    list[float | NDArray[np.float64]],
+]:
+    problem = problem.with_batch_evaluator(process_batch_evaluator(batch_evaluator))
+
+    def workers(
+        _func: Callable[..., Any], arguments: Iterable[NDArray[np.float64]]
+    ) -> list[float | NDArray[np.float64]]:
+        # SciPy supplies the objective wrapped for its own argument handling.
+        # Optimagic already binds these arguments, so route the same points through
+        # batch_fun to collect their history outside the worker processes.
+        return problem.batch_fun(list(arguments), n_cores=n_cores)
+
+    return workers
 
 
 def _get_scipy_bounds(bounds: InternalBounds) -> ScipyBounds | None:
